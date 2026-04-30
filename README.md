@@ -21,9 +21,15 @@ Create the following variables locally and in Vercel:
 NEXT_PUBLIC_SUPABASE_URL=
 SUPABASE_SERVICE_ROLE_KEY=
 RESEND_API_KEY=
+LEAD_FROM_EMAIL=
 MAKE_WEBHOOK_URL=
 LEAD_RECEIVER_EMAIL=
 ```
+
+`LEAD_FROM_EMAIL` should be a sender on a verified Resend domain in production,
+for example `Rotterdam Loodgieters Service <leads@yourdomain.nl>`. The default
+`onboarding@resend.dev` sender is only suitable for testing and may not send to
+arbitrary customer email addresses.
 
 ## Supabase table
 

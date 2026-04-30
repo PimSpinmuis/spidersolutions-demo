@@ -65,6 +65,10 @@ function requiredEnv(name: string) {
   return value;
 }
 
+function getFromEmail() {
+  return process.env.LEAD_FROM_EMAIL || site.fromEmail;
+}
+
 function escapeHtml(value: string) {
   return value
     .replaceAll("&", "&amp;")
@@ -177,6 +181,56 @@ function logFailedNotifications(results: NotificationResult[], leadId?: string) 
   }
 }
 
+type EmailSendResult = {
+  data?: unknown;
+  error?: unknown;
+};
+
+type SendEmailArgs = {
+  label: string;
+  send: () => Promise<EmailSendResult>;
+  to: string;
+  subject: string;
+  leadId?: string;
+};
+
+async function sendLoggedEmail({
+  label,
+  send,
+  to,
+  subject,
+  leadId,
+}: SendEmailArgs) {
+  console.info(`${label} send started.`, {
+    leadId,
+    to,
+    subject,
+  });
+
+  const response = await send();
+
+  console.info(`${label} Resend response.`, {
+    leadId,
+    to,
+    subject,
+    data: response.data,
+    error: response.error,
+  });
+
+  if (response.error) {
+    console.error(`${label} Resend error.`, {
+      leadId,
+      to,
+      subject,
+      error: response.error,
+    });
+
+    throw response.error;
+  }
+
+  return response;
+}
+
 async function triggerMakeWebhook(
   lead: LeadPayload,
   webhookUrl: string,
@@ -235,6 +289,7 @@ export async function POST(request: Request) {
     const resend = getResend();
     const leadReceiverEmail = requiredEnv("LEAD_RECEIVER_EMAIL");
     const makeWebhookUrl = requiredEnv("MAKE_WEBHOOK_URL");
+    const fromEmail = getFromEmail();
 
     const { data, error } = await supabase
       .from("leads")
@@ -259,34 +314,66 @@ export async function POST(request: Request) {
         ? String(data.id)
         : undefined;
 
+    const leadForNotifications = {
+      ...lead,
+      postalCode: normalizedPostalCode,
+    };
+
     const [leadNotificationResult, confirmationEmailResult, makeWebhookResult] =
       await Promise.allSettled([
-        resend.emails.send({
-          from: site.fromEmail,
+        sendLoggedEmail({
+          label: "Client notification email",
           to: leadReceiverEmail,
-          replyTo: lead.email,
           subject: "🚨 Nieuwe aanvraag – direct bellen",
-          text: leadNotificationText({
-            ...lead,
-            postalCode: normalizedPostalCode,
-          }),
-          html: leadNotificationHtml({
-            ...lead,
-            postalCode: normalizedPostalCode,
-          }),
+          leadId,
+          send: () =>
+            resend.emails.send({
+              from: fromEmail,
+              to: leadReceiverEmail,
+              replyTo: lead.email,
+              subject: "🚨 Nieuwe aanvraag – direct bellen",
+              text: leadNotificationText(leadForNotifications),
+              html: leadNotificationHtml(leadForNotifications),
+            }),
         }),
-        resend.emails.send({
-          from: site.fromEmail,
+        sendLoggedEmail({
+          label: "Lead confirmation email",
           to: lead.email,
           subject: `Uw aanvraag bij ${site.name}`,
-          html: confirmationHtml({ ...lead, postalCode: normalizedPostalCode }),
-        }),
-        triggerMakeWebhook(
-          { ...lead, postalCode: normalizedPostalCode },
-          makeWebhookUrl,
           leadId,
-        ),
+          send: () =>
+            resend.emails.send({
+              from: fromEmail,
+              to: lead.email,
+              subject: `Uw aanvraag bij ${site.name}`,
+              html: confirmationHtml(leadForNotifications),
+            }),
+        }),
+        triggerMakeWebhook(leadForNotifications, makeWebhookUrl, leadId),
       ]);
+
+    const confirmationEmailSent =
+      confirmationEmailResult.status === "fulfilled" &&
+      !confirmationEmailResult.value.error;
+
+    if (!confirmationEmailSent) {
+      console.error("Lead confirmation email was not sent.", {
+        leadId,
+        to: lead.email,
+        result: confirmationEmailResult,
+        likelyCause: fromEmail.includes("@resend.dev")
+          ? "Resend resend.dev sender can only send test emails to verified recipients. Use a verified domain sender for production customer emails."
+          : undefined,
+      });
+    }
+
+    if (fromEmail.includes("@resend.dev")) {
+      console.warn("Resend production sender warning.", {
+        leadId,
+        from: fromEmail,
+        note: "The resend.dev sender is for testing. Resend requires a verified domain sender to email arbitrary customer recipients in production.",
+      });
+    }
 
     logFailedNotifications(
       [
@@ -300,7 +387,16 @@ export async function POST(request: Request) {
       leadId,
     );
 
-    return NextResponse.json({ ok: true, leadId }, { status: 201 });
+    return NextResponse.json(
+      {
+        ok: true,
+        leadId,
+        ...(process.env.NODE_ENV !== "production"
+          ? { confirmationEmailSent }
+          : {}),
+      },
+      { status: 201 },
+    );
   } catch (error) {
     console.error("Lead submission failed.", error);
 
